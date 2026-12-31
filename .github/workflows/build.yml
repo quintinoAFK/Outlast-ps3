@@ -1,0 +1,49 @@
+name: Build PS3 Homebrew
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache PSL1GHT
+        uses: actions/cache@v4
+        with:
+          path: /opt/PSL1GHT
+          key: psl1ght-${{ runner.os }}-v1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make gcc g++ flex bison texinfo \
+            libncurses5-dev libssl-dev zlib1g-dev libgmp3-dev \
+            libmpfr-dev libmpc-dev build-essential pkg-config \
+            autoconf automake libtool python3
+
+      - name: Build PSL1GHT (if not cached)
+        run: |
+          if [ ! -d /opt/PSL1GHT/bin ]; then
+            sudo git clone --recursive https://github.com/ps3dev/PSL1GHT.git /opt/PSL1GHT
+            sudo chown -R $USER:$USER /opt/PSL1GHT
+            cd /opt/PSL1GHT
+            make install-ctrl
+            make
+            make install
+          fi
+
+      - name: Build game
+        run: |
+          export PSL1GHT=/opt/PSL1GHT
+          export PATH=$PATH:/opt/PSL1GHT/bin
+          make pkg
+
+      - name: Upload .pkg
+        uses: actions/upload-artifact@v4
+        with:
+          name: outlast-ps3-pkg
+          path: outlast-ps3.pkg
