@@ -8,22 +8,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Baixar ambiente PS3 pronto (PSL1GHT + compilador)
+      - name: Baixar toolchain pre-compilado
         run: |
-          sudo apt-get update
-          sudo apt-get install -y wget tar make gcc g++
-          
-          # Baixa o pacote oficial pré-compilado do PSL1GHT
-          wget -q https://github.com/ps3dev/PSL1GHT/releases/download/1.1.0/psl1ght-linux-x86_64.tar.gz -O psl1ght.tar.gz
-          tar xzf psl1ght.tar.gz
-          
-          # Mostra o que extraiu
-          ls -la
+          mkdir -p $HOME/ps3dev
+          cd $HOME
+          # Usa curl (segue redirect) e pega o nightly mais recente
+          curl -sL https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-07-26/ps3dev-linux-X64.tar.gz -o ps3dev.tar.gz
+          tar xzf ps3dev.tar.gz -C $HOME
 
-      - name: Compilar o jogo (.self)
+      - name: Compilar o jogo
         run: |
-          export PSL1GHT=$(pwd)/psl1ght
-          export PATH=$PATH:$PSL1GHT/bin:$PSL1GHT/ppu/bin
+          export PS3DEV=$HOME/ps3dev
+          export PSL1GHT=$PS3DEV
+          export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
+          ppu-gcc --version
           make
 
       - name: Enviar .self
