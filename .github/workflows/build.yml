@@ -1,8 +1,6 @@
-name: Build PS3
+name: Build PS3 SELF
 
-on:
-  push:
-  workflow_dispatch:
+on: [push, workflow_dispatch]
 
 jobs:
   build:
@@ -10,28 +8,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install deps
-        run: sudo apt-get update && sudo apt-get install -y wget tar make gcc
-
-      - name: Download prebuilt toolchain
+      - name: Baixar ambiente PS3 pronto (PSL1GHT + compilador)
         run: |
-          cd $GITHUB_WORKSPACE
-          wget -q https://github.com/ps3dev/ps3libraries/releases/download/v1.0/ps3dev.tar.gz -O ps3dev.tar.gz || \
-          curl -sL https://github.com/ps3dev/ps3toolchain/releases/latest/download/ps3dev-linux.tar.gz -o ps3dev.tar.gz
-          tar xzf ps3dev.tar.gz
+          sudo apt-get update
+          sudo apt-get install -y wget tar make gcc g++
+          
+          # Baixa o pacote oficial pré-compilado do PSL1GHT
+          wget -q https://github.com/ps3dev/PSL1GHT/releases/download/1.1.0/psl1ght-linux-x86_64.tar.gz -O psl1ght.tar.gz
+          tar xzf psl1ght.tar.gz
+          
+          # Mostra o que extraiu
           ls -la
 
-      - name: Set env
+      - name: Compilar o jogo (.self)
         run: |
-          echo "PS3DEV=$GITHUB_WORKSPACE/ps3dev" >> $GITHUB_ENV
-          echo "PSL1GHT=$GITHUB_WORKSPACE/ps3dev" >> $GITHUB_ENV
-          echo "PATH=$GITHUB_WORKSPACE/ps3dev/bin:$GITHUB_WORKSPACE/ps3dev/ppu/bin:$GITHUB_WORKSPACE/ps3dev/spu/bin:$PATH" >> $GITHUB_ENV
+          export PSL1GHT=$(pwd)/psl1ght
+          export PATH=$PATH:$PSL1GHT/bin:$PSL1GHT/ppu/bin
+          make
 
-      - name: Build
-        run: make
-
-      - name: Upload
+      - name: Enviar .self
         uses: actions/upload-artifact@v4
         with:
-          name: game-self
-          path: "*.self"
+          name: outlast-ps3-self
+          path: outlast-ps3.self
