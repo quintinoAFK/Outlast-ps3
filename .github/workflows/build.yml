@@ -8,6 +8,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      PSL1GHT: /opt/PSL1GHT
+
     steps:
       - uses: actions/checkout@v4
 
@@ -15,7 +18,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /opt/PSL1GHT
-          key: psl1ght-${{ runner.os }}-v1
+          key: psl1ght-${{ runner.os }}-v2
 
       - name: Install dependencies
         run: |
@@ -31,9 +34,10 @@ jobs:
             sudo git clone --recursive https://github.com/ps3dev/PSL1GHT.git /opt/PSL1GHT
             sudo chown -R $USER:$USER /opt/PSL1GHT
             cd /opt/PSL1GHT
+            export PSL1GHT=/opt/PSL1GHT
             make install-ctrl
             make
-            make install
+            sudo make install
           fi
 
       - name: Build game
