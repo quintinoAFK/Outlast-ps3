@@ -8,18 +8,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Baixar toolchain pre-compilado
+      - name: Build com Docker (ambiente PS3 pronto)
         run: |
-          curl -sSLO https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-07-26/ps3dev-linux-X64.tar.gz
-          tar xzf ps3dev-linux-X64.tar.gz -C "$HOME"
-
-      - name: Compilar o jogo
-        run: |
-          export PS3DEV=$HOME/ps3dev
-          export PSL1GHT=$PS3DEV
-          export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
-          ppu-gcc --version
-          make
+          docker run --rm -v $PWD:/src -w /src \
+            ghcr.io/ps3dev/ps3dev:latest \
+            make
 
       - name: Enviar .self
         uses: actions/upload-artifact@v4
