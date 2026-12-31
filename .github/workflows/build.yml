@@ -7,18 +7,13 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     env:
       PSL1GHT: /opt/PSL1GHT
+      PS3DEV: /opt/ps3dev
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Cache PSL1GHT
-        uses: actions/cache@v4
-        with:
-          path: /opt/PSL1GHT
-          key: psl1ght-${{ runner.os }}-v2
 
       - name: Install dependencies
         run: |
@@ -26,24 +21,52 @@ jobs:
           sudo apt-get install -y git make gcc g++ flex bison texinfo \
             libncurses5-dev libssl-dev zlib1g-dev libgmp3-dev \
             libmpfr-dev libmpc-dev build-essential pkg-config \
-            autoconf automake libtool python3
+            autoconf automake libtool python3 wget
 
-      - name: Build PSL1GHT (if not cached)
+      - name: Cache PS3 toolchain + PSL1GHT
+        id: cache-ps3
+        uses: actions/cache@v4
+        with:
+          path: |
+            /opt/ps3dev
+            /opt/PSL1GHT
+          key: ps3dev-psl1ght-v3
+
+      - name: Install ps3toolchain + PSL1GHT
+        if: steps.cache-ps3.outputs.cache-hit != 'true'
         run: |
-          if [ ! -d /opt/PSL1GHT/bin ]; then
-            sudo git clone --recursive https://github.com/ps3dev/PSL1GHT.git /opt/PSL1GHT
-            sudo chown -R $USER:$USER /opt/PSL1GHT
-            cd /opt/PSL1GHT
+          sudo mkdir -p /opt/ps3dev /opt/PSL1GHT
+          sudo chown -R $USER:$USER /opt/ps3dev /opt/PSL1GHT
+
+          # Baixa toolchain pré-compilado (mais rápido e confiável)
+          cd /opt
+          wget -q https://github.com/ps3dev/ps3toolchain/releases/download/2023-09-26/ps3dev-2023-09-26.tar.gz -O ps3dev.tar.gz || \
+          wget -q https://github.com/ps3dev/ps3toolchain/releases/latest/download/ps3dev-linux.tar.gz -O ps3dev.tar.gz
+          tar -xzf ps3dev.tar.gz -C /opt || true
+
+          # Se não existir o prebuilt, compila (fallback)
+          if [ ! -d /opt/ps3dev/ppu/bin ]; then
+            git clone --depth 1 https://github.com/ps3dev/ps3toolchain.git /opt/ps3toolchain
+            cd /opt/ps3toolchain
+            export PS3DEV=/opt/ps3dev
             export PSL1GHT=/opt/PSL1GHT
-            make install-ctrl
-            make
-            sudo make install
+            ./toolchain.sh
           fi
+
+          # Clona PSL1GHT
+          git clone --recursive https://github.com/ps3dev/PSL1GHT.git /opt/PSL1GHT
+          cd /opt/PSL1GHT
+          export PS3DEV=/opt/ps3dev
+          export PSL1GHT=/opt/PSL1GHT
+          make install-ctrl
+          make
+          make install
 
       - name: Build game
         run: |
+          export PS3DEV=/opt/ps3dev
           export PSL1GHT=/opt/PSL1GHT
-          export PATH=$PATH:/opt/PSL1GHT/bin
+          export PATH=$PATH:/opt/ps3dev/ppu/bin:/opt/ps3dev/bin:/opt/PSL1GHT/bin
           make pkg
 
       - name: Upload .pkg
