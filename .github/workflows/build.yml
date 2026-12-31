@@ -1,21 +1,26 @@
-name: Build PS3 SELF
+name: Build PS3 ELF
 
 on: [push, workflow_dispatch]
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ps3dev/ps3dev:latest
+      options: --user root
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build com Docker (ambiente PS3 pronto)
+      - name: Compilar
         run: |
-          docker run --rm -v $PWD:/src -w /src \
-            ghcr.io/ps3dev/ps3dev:latest \
-            make
+          export PSL1GHT=/opt/ps3dev
+          export PS3DEV=/opt/ps3dev
+          export PATH=/opt/ps3dev/bin:/opt/ps3dev/ppu/bin:/opt/ps3dev/spu/bin:$PATH
+          make
 
-      - name: Enviar .self
+      - name: Enviar jogo.elf
         uses: actions/upload-artifact@v4
         with:
-          name: outlast-ps3-self
-          path: outlast-ps3.self
+          name: jogo-ps3-elf
+          path: jogo.elf
