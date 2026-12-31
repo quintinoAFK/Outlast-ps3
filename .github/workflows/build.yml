@@ -1,4 +1,4 @@
-name: Build PS3 Homebrew
+name: Build PS3 SELF
 
 on:
   push:
@@ -7,30 +7,57 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container:
-      image: ps3dev/ps3dev:latest
-      options: --user root
+    runs-on: ubuntu-22.04
+    env:
+      PS3DEV: /opt/ps3dev
+      PSL1GHT: /opt/ps3dev/PSL1GHT
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show environment
+      - name: Install dependencies
         run: |
-          echo "PSL1GHT=$PSL1GHT"
-          echo "PS3DEV=$PS3DEV"
-          which ppu-gcc || true
-          ls -la /usr/local/ps3dev 2>/dev/null || true
+          sudo apt-get update
+          sudo apt-get install -y git make gcc g++ flex bison texinfo \
+            libncurses5-dev libssl-dev zlib1g-dev libgmp3-dev \
+            libmpfr-dev libmpc-dev build-essential pkg-config \
+            autoconf automake libtool wget patch
 
-      - name: Build game
+      - name: Cache ps3toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: /opt/ps3dev
+          key: ps3toolchain-v1-${{ runner.os }}
+
+      - name: Build ps3toolchain (se não tiver cache)
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
-          export PSL1GHT=${PSL1GHT:-/usr/local/ps3dev/PSL1GHT}
-          export PS3DEV=${PS3DEV:-/usr/local/ps3dev}
-          export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PSL1GHT/bin
-          make pkg
+          sudo mkdir -p /opt/ps3dev
+          sudo chown -R $USER:$USER /opt/ps3dev
+          git clone --depth 1 https://github.com/ps3dev/ps3toolchain.git /tmp/ps3toolchain
+          cd /tmp/ps3toolchain
+          # Toolchain mínimo: só PPU + PSL1GHT, sem extra libs
+          ./toolchain.sh ppu
+          # Agora clona e instala PSL1GHT
+          git clone --depth 1 https://github.com/ps3dev/PSL1GHT.git /opt/ps3dev/PSL1GHT
+          cd /opt/ps3dev/PSL1GHT
+          export PS3DEV=/opt/ps3dev
+          export PSL1GHT=/opt/ps3dev/PSL1GHT
+          export PATH=$PATH:/opt/ps3dev/bin:/opt/ps3dev/ppu/bin:/opt/PSL1GHT/bin
+          make install-ctrl
+          make
+          make install
 
-      - name: Upload .pkg
+      - name: Build game (.self)
+        run: |
+          export PS3DEV=/opt/ps3dev
+          export PSL1GHT=/opt/ps3dev/PSL1GHT
+          export PATH=$PATH:/opt/ps3dev/bin:/opt/ps3dev/ppu/bin:/opt/PSL1GHT/bin
+          make
+
+      - name: Upload .self
         uses: actions/upload-artifact@v4
         with:
-          name: outlast-ps3-pkg
-          path: outlast-ps3.pkg
+          name: outlast-ps3-self
+          path: outlast-ps3.self
