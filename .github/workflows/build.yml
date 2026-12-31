@@ -4,17 +4,14 @@ on: [push, workflow_dispatch]
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Baixar toolchain pre-compilado
         run: |
-          mkdir -p $HOME/ps3dev
-          cd $HOME
-          # Usa curl (segue redirect) e pega o nightly mais recente
-          curl -sL https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-07-26/ps3dev-linux-X64.tar.gz -o ps3dev.tar.gz
-          tar xzf ps3dev.tar.gz -C $HOME
+          curl -sSLO https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-07-26/ps3dev-linux-X64.tar.gz
+          tar xzf ps3dev-linux-X64.tar.gz -C "$HOME"
 
       - name: Compilar o jogo
         run: |
