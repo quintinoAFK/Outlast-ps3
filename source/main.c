@@ -1,419 +1,292 @@
-#include <malloc.h>
-#include <math.h>
-#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <malloc.h>
+#include <unistd.h>
 #include <ppu-types.h>
 #include <sysutil/video.h>
 #include <rsx/rsx.h>
+#include <rsx/gcm_sys.h>
 #include <io/pad.h>
 
 #define HOST_SIZE (32*1024*1024)
 #define CB_SIZE   0x100000
 
-/* Resolucao interna 320x180 com upscale 4x = 1280x720 (60 FPS no PS3) */
-#define RW 320
-#define RH 180
+#define MAP_W 16
+#define MAP_H 16
 
-#define MAP_W 20
-#define MAP_H 20
-
-/* Mapa do Capítulo 1 (Mount Massive):
-   '0' = patio externo (terra/grama)
-   '1' = azulejo interno do asilo
-   '2' = fachada do hospital (pedra com janelas)
-   '3' = cerca/portao (parkour com X)
-   '4' = porta de entrada
-   '5' = torres altas do castelo/hospital
-   '6' = muro lateral do patio */
 static const char *mapa[MAP_H] = {
-    "66666666666666666666",
-    "60000000000000000006",
-    "60000000000000000006",
-    "60000000000000000006",
-    "60000002222222220006",
-    "60000002555555250006",
-    "60000002555555250006",
-    "60000002555555250006",
-    "60000002222222220006",
-    "60000000000000000006",
-    "60000000000000000006",
-    "60000001111111100006",
-    "60000001000000100006",
-    "60000001000000100006",
-    "60000001004400100006",
-    "60000001111111100006",
-    "60000000000000000006",
-    "60000000003300000006",
-    "60000000000000000006",
-    "66666666666666666666"
+    "6666666666666666",
+    "6000000000000006",
+    "6000000000000006",
+    "6000222222220006",
+    "6000255555520006",
+    "6000255555520006",
+    "6000255555520006",
+    "6000222222220006",
+    "6000000000000006",
+    "6000111111110006",
+    "6000100000010006",
+    "6000100440010006",
+    "6000111111110006",
+    "6000000000000006",
+    "6000000330000006",
+    "6666666666666666"
 };
 
-static int cell_at(float x, float y) {
-    int cx = (int)x, cy = (int)y;
-    if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return 6;
-    return mapa[cy][cx] - '0';
+static int cell_at(float x, float z) {
+    int cx = (int)x, cz = (int)z;
+    if (cx < 0 || cz < 0 || cx >= MAP_W || cz >= MAP_H) return 6;
+    return mapa[cz][cx] - '0';
 }
 
-static int parede(float x, float y) {
-    int c = cell_at(x, y);
+static int parede(float x, float z) {
+    int c = cell_at(x, z);
     return (c >= 1 && c <= 6);
 }
 
-/* Buffers */
-static u32 framebuf[RW * RH];
-static u32 ceu_buf[RW * RH];
-static u8  vinheta_lut[RW * RH];
+/* ================= VERTEX 3D ================= */
+typedef struct {
+    float x, y, z;
+    float r, g, b, a;
+} Vertex;
 
-static int topo[RW];
-static float dist_col[RW];
-static float tex_u[RW];
-static int hit_tipo[RW];
-static int hit_side[RW];
+static gcmContextData *ctx = NULL;
+static videoResolution res;
+static u32 *depth_buffer = NULL;
+static u32 depth_offset = 0;
+static u32 color_offset[2] = {0, 0};
+static int cur_buf = 0;
 
-/* Hash e ruido */
-static inline u32 hash2(int x, int y) {
-    u32 h = (u32)(x * 374761393 + y * 668265263);
-    h = (h ^ (h >> 13)) * 1274126177u;
-    return h ^ (h >> 16);
+/* Lista de triangulos acumulada por frame (otimizada na CPU e enviada de uma vez) */
+static Vertex *verts = NULL;
+static int vert_count = 0;
+static int vert_cap = 0;
+
+static void vert_push(Vertex v) {
+    if (vert_count >= vert_cap) return;
+    verts[vert_count++] = v;
 }
 
-static inline float ruido(int x, int y) {
-    return (float)(hash2(x, y) & 0xFFFF) / 65535.0f;
+/* ================= MATEMATICA 3D ================= */
+typedef struct { float m[16]; } Mat4;
+
+static Mat4 mat_identity(void) {
+    Mat4 r = {{0}};
+    r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1.0f;
+    return r;
 }
 
-/* ================= TEXTURAS 64x64 ================= */
-#define TS 64
-static u32 tex_azulejo[TS * TS];
-static u32 tex_pedra[TS * TS];
-static u32 tex_cerca[TS * TS];
-static u32 tex_porta[TS * TS];
-static u32 tex_chao[TS * TS];
-static u32 tex_torre[TS * TS];
-static u32 tex_muro[TS * TS];
+static Mat4 mat_perspective(float fov_deg, float aspect, float znear, float zfar) {
+    Mat4 r = {{0}};
+    float f = 1.0f / tanf(fov_deg * 3.14159265f / 360.0f);
+    r.m[0] = f / aspect;
+    r.m[5] = f;
+    r.m[10] = (zfar + znear) / (znear - zfar);
+    r.m[11] = -1.0f;
+    r.m[14] = (2.0f * zfar * znear) / (znear - zfar);
+    return r;
+}
 
-static void init_texturas(void) {
-    for (int y = 0; y < TS; y++) {
-        for (int x = 0; x < TS; x++) {
-            float n = ruido(x, y);
+static Mat4 mat_lookat(float ex, float ey, float ez,
+                       float tx, float ty, float tz) {
+    float fx = tx - ex, fy = ty - ey, fz = tz - ez;
+    float fl = sqrtf(fx*fx + fy*fy + fz*fz);
+    if (fl > 0.0001f) { fx /= fl; fy /= fl; fz /= fl; }
 
-            /* 1: Azulejo fosco do asilo */
-            {
-                int rej = (x % 16 == 0 || y % 16 == 0);
-                int v = rej ? 32 : (int)(90 + n * 30);
-                tex_azulejo[y * TS + x] = 0xFF000000 | ((v * 82 / 100) << 16) | ((v * 92 / 100) << 8) | v;
+    float sx = fy * 1.0f - fz * 0.0f;
+    float sy = fz * 0.0f - fx * 1.0f;
+    float sz = fx * 0.0f - fy * 0.0f;
+    float sl = sqrtf(sx*sx + sy*sy + sz*sz);
+    if (sl > 0.0001f) { sx /= sl; sy /= sl; sz /= sl; }
+
+    float ux = sy * fz - sz * fy;
+    float uy = sz * fx - sx * fz;
+    float uz = sx * fy - sy * fx;
+
+    Mat4 r = mat_identity();
+    r.m[0] = sx;  r.m[4] = sy;  r.m[8]  = sz;
+    r.m[1] = ux;  r.m[5] = uy;  r.m[9]  = uz;
+    r.m[2] = -fx; r.m[6] = -fy; r.m[10] = -fz;
+    r.m[12] = -(sx*ex + sy*ey + sz*ez);
+    r.m[13] = -(ux*ex + uy*ey + uz*ez);
+    r.m[14] =  (fx*ex + fy*ey + fz*ez);
+    return r;
+}
+
+static Mat4 mat_mul(Mat4 a, Mat4 b) {
+    Mat4 r;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            r.m[i*4 + j] =
+                a.m[0*4 + j] * b.m[i*4 + 0] +
+                a.m[1*4 + j] * b.m[i*4 + 1] +
+                a.m[2*4 + j] * b.m[i*4 + 2] +
+                a.m[3*4 + j] * b.m[i*4 + 3];
+        }
+    }
+    return r;
+}
+
+/* ================= CONSTRUCAO DE QUADS 3D ================= */
+static void add_quad(Mat4 mvp,
+                     float x0, float y0, float z0,
+                     float x1, float y1, float z1,
+                     float x2, float y2, float z2,
+                     float x3, float y3, float z3,
+                     float r, float g, float b, float a) {
+    float xs[4] = {x0, x1, x2, x3};
+    float ys[4] = {y0, y1, y2, y3};
+    float zs[4] = {z0, z1, z2, z3};
+    Vertex v[4];
+
+    for (int i = 0; i < 4; i++) {
+        float x = xs[i], y = ys[i], z = zs[i];
+        float ox = mvp.m[0]*x + mvp.m[4]*y + mvp.m[8]*z + mvp.m[12];
+        float oy = mvp.m[1]*x + mvp.m[5]*y + mvp.m[9]*z + mvp.m[13];
+        float oz = mvp.m[2]*x + mvp.m[6]*y + mvp.m[10]*z + mvp.m[14];
+        float ow = mvp.m[3]*x + mvp.m[7]*y + mvp.m[11]*z + mvp.m[15];
+        if (ow < 0.05f) return;
+        float invw = 1.0f / ow;
+
+        v[i].x = (ox * invw * 0.5f + 0.5f) * res.width;
+        v[i].y = (oy * invw * 0.5f + 0.5f) * res.height;
+        v[i].z = oz * invw;
+        v[i].r = r; v[i].g = g; v[i].b = b; v[i].a = a;
+    }
+
+    vert_push(v[0]); vert_push(v[1]); vert_push(v[2]);
+    vert_push(v[0]); vert_push(v[2]); vert_push(v[3]);
+}
+
+/* ================= MUNDO 3D ================= */
+static void build_world_3d(Mat4 mvp, int noturna) {
+    vert_count = 0;
+
+    float cr = noturna ? 0.02f : 0.14f;
+    float cg = noturna ? 0.12f : 0.12f;
+    float cb = noturna ? 0.03f : 0.10f;
+
+    /* Chao 3D */
+    add_quad(mvp,
+             0, 0, 0,
+             MAP_W, 0, 0,
+             MAP_W, 0, MAP_H,
+             0, 0, MAP_H,
+             cr, cg, cb, 1.0f);
+
+    /* Teto 3D */
+    float tr = noturna ? 0.01f : 0.10f;
+    float tg = noturna ? 0.05f : 0.10f;
+    float tb = noturna ? 0.02f : 0.14f;
+    add_quad(mvp,
+             0, 3.2f, 0,
+             MAP_W, 3.2f, 0,
+             MAP_W, 3.2f, MAP_H,
+             0, 3.2f, MAP_H,
+             tr, tg, tb, 1.0f);
+
+    /* Paredes 3D com alturas diferentes (torres mais altas!) */
+    for (int z = 0; z < MAP_H; z++) {
+        for (int x = 0; x < MAP_W; x++) {
+            int c = mapa[z][x] - '0';
+            if (c == 0) continue;
+
+            float h = 3.2f;
+            float r = 0.40f, g = 0.36f, b = 0.32f;
+            if (c == 1) { r = 0.45f; g = 0.48f; b = 0.52f; }         /* azulejo */
+            else if (c == 2) { r = 0.42f; g = 0.34f; b = 0.26f; h = 4.2f; } /* fachada */
+            else if (c == 3) { r = 0.20f; g = 0.20f; b = 0.20f; h = 1.8f; } /* cerca */
+            else if (c == 4) { r = 0.30f; g = 0.18f; b = 0.08f; }         /* porta */
+            else if (c == 5) { r = 0.38f; g = 0.32f; b = 0.26f; h = 6.5f; } /* torres */
+            else if (c == 6) { r = 0.32f; g = 0.30f; b = 0.28f; h = 3.4f; } /* muro */
+
+            if (noturna) {
+                r *= 0.25f; g *= 1.1f; b *= 0.3f;
             }
 
-            /* 2: Fachada de pedra do hospital com janelas iluminadas */
-            {
-                int rej = (x % 8 == 0 || y % 8 == 0);
-                int v = rej ? 25 : (int)(62 + n * 22);
-                u32 cor = 0xFF000000 | ((v * 102 / 100) << 16) | ((v * 88 / 100) << 8) | (v * 70 / 100);
+            float x0 = (float)x, x1 = x + 1.0f;
+            float z0 = (float)z, z1 = z + 1.0f;
 
-                /* Janela amarela quente */
-                if (x >= 18 && x <= 46 && y >= 10 && y <= 38) {
-                    float fl = 0.85f + 0.15f * sinf(x * 1.5f + y);
-                    int wr = (int)(255 * fl);
-                    int wg = (int)(185 * fl);
-                    int wb = (int)(75 * fl);
-                    if (x == 32 || y == 24) { wr /= 3; wg /= 3; wb /= 3; }
-                    cor = 0xFF000000 | (wr << 16) | (wg << 8) | wb;
-                }
-                tex_pedra[y * TS + x] = cor;
-            }
-
-            /* 3: Cerca de ferro preta */
-            {
-                int barra = (x % 8) < 3;
-                int v = barra ? (int)(68 + n * 25) : 10;
-                tex_cerca[y * TS + x] = 0xFF000000 | (v << 16) | (v << 8) | v;
-            }
-
-            /* 4: Porta de madeira escura com macaneta */
-            {
-                int v = (int)(50 + n * 18);
-                u32 cor = 0xFF000000 | ((v * 65 / 100) << 16) | ((v * 42 / 100) << 8) | (v * 22 / 100);
-                if (x % 14 < 2) cor = 0xFF181008;
-                if (x >= 48 && x <= 54 && y >= 28 && y <= 34) cor = 0xFFC0B080;
-                tex_porta[y * TS + x] = cor;
-            }
-
-            /* 5: Torres de pedra do castelo (com janelas no topo) */
-            {
-                int rej = (x % 10 == 0 || y % 10 == 0);
-                int v = rej ? 22 : (int)(50 + n * 20);
-                u32 cor = 0xFF000000 | ((v * 90 / 100) << 16) | ((v * 82 / 100) << 8) | (v * 70 / 100);
-                if (x >= 22 && x <= 42 && y >= 14 && y <= 30) {
-                    cor = 0xFFFFC060;
-                }
-                tex_torre[y * TS + x] = cor;
-            }
-
-            /* 6: Muro do pátio (pedra escura) */
-            {
-                int rej = (x % 8 == 0 || y % 8 == 0);
-                int v = rej ? 20 : (int)(48 + n * 20);
-                tex_muro[y * TS + x] = 0xFF000000 | ((v * 95 / 100) << 16) | ((v * 90 / 100) << 8) | (v * 82 / 100);
-            }
-
-            /* Chao: terra/grama escura com pedras */
-            {
-                int v = (int)(24 + n * 18);
-                u32 cor = 0xFF000000 | ((v * 78 / 100) << 16) | ((v * 90 / 100) << 8) | (v * 62 / 100);
-                if (ruido(x / 2, y / 2) > 0.80f) cor = 0xFF1C140C;
-                tex_chao[y * TS + x] = cor;
-            }
+            if (z > 0 && mapa[z-1][x] == '0')
+                add_quad(mvp, x0,0,z0, x1,0,z0, x1,h,z0, x0,h,z0, r*0.9f, g*0.9f, b*0.9f, 1.0f);
+            if (z < MAP_H-1 && mapa[z+1][x] == '0')
+                add_quad(mvp, x1,0,z1, x0,0,z1, x0,h,z1, x1,h,z1, r*0.8f, g*0.8f, b*0.8f, 1.0f);
+            if (x > 0 && mapa[z][x-1] == '0')
+                add_quad(mvp, x0,0,z1, x0,0,z0, x0,h,z0, x0,h,z1, r*0.95f, g*0.95f, b*0.95f, 1.0f);
+            if (x < MAP_W-1 && mapa[z][x+1] == '0')
+                add_quad(mvp, x1,0,z0, x1,0,z1, x1,h,z1, x1,h,z0, r*0.85f, g*0.85f, b*0.85f, 1.0f);
         }
     }
 }
 
-/* ================= CEU + MONTANHAS ================= */
-static void init_ceu(void) {
-    int horizonte = RH / 2;
-    for (int y = 0; y < horizonte; y++) {
-        float t = (float)y / (float)horizonte;
-        int r, g, b;
-        if (t < 0.45f) {
-            float k = t / 0.45f;
-            r = (int)(45 + k * 100);
-            g = (int)(50 + k * 60);
-            b = (int)(72 - k * 35);
-        } else {
-            float k = (t - 0.45f) / 0.55f;
-            r = (int)(155 + k * 70);
-            g = (int)(115 + k * 40);
-            b = (int)(35 + k * 15);
-        }
-        for (int x = 0; x < RW; x++) {
-            float n = ruido(x / 4, y) * 0.35f + ruido(x, y / 2) * 0.15f;
-            int rr = r - (int)(n * 80);
-            int gg = g - (int)(n * 60);
-            int bb = b - (int)(n * 35);
-            if (rr < 0) rr = 0; if (gg < 0) gg = 0; if (bb < 0) bb = 0;
-            ceu_buf[y * RW + x] = 0xFF000000 | (rr << 16) | (gg << 8) | bb;
-        }
-    }
+/* ================= ENVIO PARA GPU (DRAW) ================= */
+static void draw_vertex_list(void) {
+    /* Envia a lista de vertices transformados em NDC para o RSX desenhar */
+    rsxSetViewport(ctx, 0, 0, res.width, res.height, 0.0f, 1.0f, 1.0f, 1.0f);
+    rsxSetScissor(ctx, 0, 0, res.width, res.height);
+    rsxSetDepthTestEnable(ctx, GCM_TRUE);
+    rsxSetDepthFunc(ctx, GCM_LESS);
+    rsxSetDepthWriteEnable(ctx, GCM_TRUE);
+    rsxSetCullFace(ctx, GCM_CULL_NONE);
+    rsxSetShadeModel(ctx, GCM_SHADE_MODEL_FLAT);
 
-    for (int x = 0; x < RW; x++) {
-        float m1 = 0.16f + 0.06f * sinf(x * 0.03f) + 0.04f * sinf(x * 0.08f + 1.0f);
-        float m2 = 0.24f + 0.05f * sinf(x * 0.05f + 2.0f);
-        int y_m1 = horizonte - (int)(m1 * RH);
-        int y_m2 = horizonte - (int)(m2 * RH);
+    /* Aloca os vertices na memoria RSX e desenha */
+    u32 vtx_size = vert_count * sizeof(Vertex);
+    if (vtx_size == 0) return;
 
-        for (int y = y_m1; y < horizonte; y++) {
-            if (y < 0) continue;
-            float n = ruido(x / 2, y / 2);
-            int v = (int)(30 + n * 25);
-            if (y < y_m1 + 6 && n > 0.45f) ceu_buf[y * RW + x] = 0xFF606870;
-            else ceu_buf[y * RW + x] = 0xFF000000 | (v << 16) | ((v + 4) << 8) | (v + 8);
-        }
-        for (int y = y_m2; y < horizonte; y++) {
-            if (y < 0) continue;
-            float n = ruido(x / 2 + 50, y / 2);
-            int v = (int)(18 + n * 18);
-            ceu_buf[y * RW + x] = 0xFF000000 | (v << 16) | (v << 8) | (v + 5);
-        }
-    }
+    void *rsxVerts = rsxMemalign(64, vtx_size);
+    memcpy(rsxVerts, verts, vtx_size);
+
+    u32 offset = 0;
+    rsxAddressToOffset(rsxVerts, &offset);
+
+    rsxBindVertexArrayAttrib(ctx, 0, GCM_VERTEX_DATA_TYPE_F32, 3, 0, offset);
+    rsxBindVertexArrayAttrib(ctx, 3, GCM_VERTEX_DATA_TYPE_F32, 4, 12, offset);
+    rsxDrawVertexArray(ctx, GCM_TYPE_TRIANGLES, 0, vert_count);
+
+    rsxFree(rsxVerts);
 }
 
-static void init_vinheta(void) {
-    float cx = RW * 0.5f, cy = RH * 0.5f;
-    float raio = RH * 0.48f;
-    for (int y = 0; y < RH; y++) {
-        for (int x = 0; x < RW; x++) {
-            float dx = x - cx, dy = y - cy;
-            float d = sqrtf(dx * dx + (dy * dy) / 0.92f);
-            if (d > raio) vinheta_lut[y * RW + x] = 0;
-            else if (d > raio * 0.86f) {
-                float t = (d - raio * 0.86f) / (raio * 0.14f);
-                vinheta_lut[y * RW + x] = (u8)((1.0f - t) * 255.0f);
-            } else {
-                vinheta_lut[y * RW + x] = 255;
-            }
-        }
-    }
-}
-
-static void upscale_tela(u32 *tela, int W, int H) {
-    int dx_step = W / RW;
-    int dy_step = H / RH;
-    for (int y = 0; y < RH; y++) {
-        u32 *src = &framebuf[y * RW];
-        for (int dy = 0; dy < dy_step; dy++) {
-            u32 *dst = tela + (y * dy_step + dy) * W;
-            for (int x = 0; x < RW; x++) {
-                u32 c = src[x];
-                for (int dx = 0; dx < dx_step; dx++) dst[x * dx_step + dx] = c;
-            }
-        }
-    }
-}
-
-static void rect_buf(int x, int y, int w, int h, u32 cor) {
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > RW) w = RW - x;
-    if (y + h > RH) h = RH - y;
-    for (int j = y; j < y + h; j++)
-        for (int i = x; i < x + w; i++)
-            framebuf[j * RW + i] = cor;
-}
-
-static void hud_bateria(float bateria) {
-    int bw = 70, bh = 6, x = 6, y = 6;
-    rect_buf(x - 1, y - 1, bw + 2, bh + 2, 0xFF202020);
-    int p = (int)(bw * (bateria / 100.0f));
-    rect_buf(x, y, p, bh, bateria > 25 ? 0xFFFFFFFF : 0xFF2020FF);
-}
-
-static void aplicar_visor_noturno(float tempo, float bateria) {
-    int pisca = ((int)(tempo * 2.0f)) % 2;
-    for (int y = 0; y < RH; y++) {
-        u32 *linha = &framebuf[y * RW];
-        for (int x = 0; x < RW; x++) {
-            u8 mask = vinheta_lut[y * RW + x];
-            u32 c = linha[x];
-            int r = (c >> 16 & 0xFF);
-            int g = (c >>  8 & 0xFF);
-            int b = (c       & 0xFF);
-            if (y & 1) { r = r * 8 / 10; g = g * 9 / 10; b = b * 8 / 10; }
-            r = r * mask / 255;
-            g = g * mask / 255;
-            b = b * mask / 255;
-            linha[x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
-    }
-    if (pisca == 0) rect_buf(8, 6, 5, 5, 0xFF2020FF);
-    rect_buf(16, 7, 16, 3, 0xFF2020FF);
-    rect_buf(38, 7, 22, 3, 0xFF2020FF);
-    int bx = RW - 50, by = 6;
-    rect_buf(bx - 1, by - 1, 33, 8, 0xFF505050);
-    int pct = (int)(bateria / 100.0f * 30.0f);
-    rect_buf(bx, by, pct, 6, 0xFFE0E0E0);
-}
-
-typedef struct { float x, y; } P2;
-static void tri_buf(P2 a, u32 ca, P2 b, u32 cb, P2 c, u32 cc) {
-    int minx = (int)fminf(fminf(a.x, b.x), c.x);
-    int maxx = (int)fmaxf(fmaxf(a.x, b.x), c.x);
-    int miny = (int)fminf(fminf(a.y, b.y), c.y);
-    int maxy = (int)fmaxf(fmaxf(a.y, b.y), c.y);
-    if (minx < 0) minx = 0; if (miny < 0) miny = 0;
-    if (maxx >= RW) maxx = RW - 1; if (maxy >= RH) maxy = RH - 1;
-    float denom = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
-    if (fabsf(denom) < 1e-5f) return;
-    for (int y = miny; y <= maxy; y++) {
-        for (int x = minx; x <= maxx; x++) {
-            float px = x + 0.5f, py = y + 0.5f;
-            float w0 = ((b.y - c.y) * (px - c.x) + (c.x - b.x) * (py - c.y)) / denom;
-            float w1 = ((c.y - a.y) * (px - c.x) + (a.x - c.x) * (py - c.y)) / denom;
-            float w2 = 1.0f - w0 - w1;
-            if (w0 >= 0 && w1 >= 0 && w2 >= 0) {
-                int r = (int)(((ca >> 16 & 0xFF) * w0) + ((cb >> 16 & 0xFF) * w1) + ((cc >> 16 & 0xFF) * w2));
-                int g = (int)(((ca >>  8 & 0xFF) * w0) + ((cb >>  8 & 0xFF) * w1) + ((cc >>  8 & 0xFF) * w2));
-                int bl= (int)(((ca       & 0xFF) * w0) + ((cb       & 0xFF) * w1) + ((cc       & 0xFF) * w2));
-                framebuf[y * RW + x] = 0xFF000000 | (r << 16) | (g << 8) | bl;
-            }
-        }
-    }
-}
-
-static void hud_camera_outlast(float balanco, int noturna, float cam_subida) {
-    if (cam_subida <= 0.01f) return;
-
-    int bx = RW - 115;
-    int by = (int)(RH - 20 - cam_subida * 75) + (int)(balanco * 3);
-    if (by > RH) return;
-
-    u32 corpo   = noturna ? 0xFF1A331A : 0xFF1A1A1D;
-    u32 corpo_l = noturna ? 0xFF2A4A2A : 0xFF2C2C30;
-    u32 lcd     = noturna ? 0xFF88FF88 : 0xFFE6E6E6;
-    u32 borda   = noturna ? 0xFF336633 : 0xFF101012;
-    u32 pele    = noturna ? 0xFF99EE99 : 0xFFB88E6E;
-    u32 pele_l  = noturna ? 0xFFB8FFB8 : 0xFFD4B090;
-    u32 pele_es = noturna ? 0xFF66BB66 : 0xFF7A5A40;
-    u32 manga   = noturna ? 0xFF224422 : 0xFF1E1E24;
-
-    tri_buf((P2){bx+35, by+50}, manga, (P2){bx+85, by+50}, manga, (P2){bx+105, RH}, 0xFF101014);
-    tri_buf((P2){bx+35, by+50}, manga, (P2){bx+105, RH}, 0xFF101014, (P2){bx+15, RH}, manga);
-
-    tri_buf((P2){bx, by+15}, corpo_l, (P2){bx+80, by+15}, corpo, (P2){bx+80, by+60}, borda);
-    tri_buf((P2){bx, by+15}, corpo_l, (P2){bx+80, by+60}, borda, (P2){bx, by+60}, corpo);
-
-    rect_buf(bx + 22, by + 1, 35, 16, corpo_l);
-    rect_buf(bx + 28, by + 5, 23, 9, 0xFF08080A);
-    rect_buf(bx + 31, by + 7, 8, 5, 0xFF8899AA);
-
-    rect_buf(bx + 7, by + 23, 43, 29, borda);
-    rect_buf(bx + 8, by + 24, 41, 27, lcd);
-    rect_buf(bx + 10, by + 27, 15, 2, noturna ? 0xFF44AA44 : 0xFF999999);
-    rect_buf(bx + 10, by + 31, 25, 2, noturna ? 0xFF44AA44 : 0xFF999999);
-
-    rect_buf(bx + 57, by + 29, 16, 16, corpo_l);
-    rect_buf(bx + 61, by + 33, 8, 8, borda);
-
-    tri_buf((P2){bx+70, by+22}, pele, (P2){bx+95, by+18}, pele_l, (P2){bx+100, by+70}, pele_es);
-    tri_buf((P2){bx+70, by+22}, pele, (P2){bx+100, by+70}, pele_es, (P2){bx+70, by+70}, pele_es);
-
-    tri_buf((P2){bx+59, by+34}, pele_l, (P2){bx+74, by+32}, pele, (P2){bx+76, by+54}, pele_es);
-    tri_buf((P2){bx+59, by+34}, pele_l, (P2){bx+76, by+54}, pele_es, (P2){bx+59, by+54}, pele);
-    rect_buf(bx + 65, by + 36, 6, 4, noturna ? 0xFFCCFFCC : 0xFFEED0B0);
-}
-
+/* ================= MAIN ================= */
 int main(void) {
-    gcmContextData *ctx;
     videoState estado;
-    videoResolution res;
     videoConfiguration cfg = {0};
-    u32 *tela[2], offset;
-
     void *host = memalign(1024*1024, HOST_SIZE);
+
     ctx = rsxInit(CB_SIZE, HOST_SIZE, host);
+    if (!ctx) return 1;
 
     videoGetState(0, 0, &estado);
     videoGetResolution(estado.displayMode.resolution, &res);
-    int W = res.width, H = res.height;
 
     cfg.resolution = estado.displayMode.resolution;
     cfg.format = VIDEO_BUFFER_FORMAT_XRGB;
     cfg.aspect = estado.displayMode.aspect;
-    cfg.pitch = W * 4;
+    cfg.pitch = res.width * 4;
     videoConfigure(0, &cfg, NULL, 0);
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
     for (int i = 0; i < 2; i++) {
-        tela[i] = (u32*)rsxMemalign(64, W * H * 4);
-        rsxAddressToOffset(tela[i], &offset);
-        gcmSetDisplayBuffer(i, offset, W * 4, W, H);
+        u32 *buf = (u32*)rsxMemalign(64, res.width * res.height * 4);
+        rsxAddressToOffset(buf, &color_offset[i]);
+        gcmSetDisplayBuffer(i, color_offset[i], res.width * 4, res.width, res.height);
     }
 
-    init_texturas();
-    init_ceu();
-    init_vinheta();
+    depth_buffer = (u32*)rsxMemalign(64, res.width * res.height * 4);
+    rsxAddressToOffset(depth_buffer, &depth_offset);
+
+    vert_cap = 16384;
+    verts = (Vertex*)malloc(vert_cap * sizeof(Vertex));
 
     padInfo info;
     padData dados;
     ioPadInit(7);
 
-    /* Comeca no patio externo olhando para o castelo/hospital */
-    float px = 9.5f, py = 15.0f, ang = -1.57f;
-    float pitch = 0.0f;
-    int correr = 0;
-    int noturna = 0, triAntes = 0, atual = 0;
-    int xAntes = 0;
-
-    float bateria = 100.0f;
-    float walkTime = 0.0f;
-    float balanco = 0.0f;
-    float tempo = 0.0f;
-
-    int cam_ativa = 0;
-    float cam_subida = 0.0f;
-
-    int parkour_estado = 0;
-    float parkour_t = 0.0f;
-    int perto_cerca = 0;
-
-    gcmResetFlipStatus();
+    float px = 8.5f, pz = 14.0f;
+    float yaw = 0.0f, pitch = 0.0f;
+    int noturna = 0, triAntes = 0, correr = 0;
 
     while (1) {
         ioPadGetInfo(&info);
@@ -422,17 +295,8 @@ int main(void) {
             if (dados.len > 0) {
                 if (dados.BTN_START) break;
                 correr = dados.BTN_R1;
-                cam_ativa = (dados.BTN_L1 || dados.BTN_SQUARE) ? 1 : 0;
-
-                if (dados.BTN_TRIANGLE && !triAntes && cam_ativa)
-                    noturna = !noturna;
+                if (dados.BTN_TRIANGLE && !triAntes) noturna = !noturna;
                 triAntes = dados.BTN_TRIANGLE;
-
-                if (dados.BTN_CROSS && !xAntes && perto_cerca && parkour_estado == 0) {
-                    parkour_estado = 1;
-                    parkour_t = 0.0f;
-                }
-                xAntes = dados.BTN_CROSS;
             }
         }
 
@@ -440,213 +304,52 @@ int main(void) {
         float ly = (dados.ANA_L_V - 128) / 128.0f;
         if (fabsf(lx) < 0.15f) lx = 0;
         if (fabsf(ly) < 0.15f) ly = 0;
-        float andar_frente = -ly;
-        float andar_lado = lx;
-        if (dados.BTN_UP)    andar_frente =  1.0f;
-        if (dados.BTN_DOWN)  andar_frente = -1.0f;
 
         float rx = (dados.ANA_R_H - 128) / 128.0f;
         float ry = (dados.ANA_R_V - 128) / 128.0f;
         if (fabsf(rx) < 0.15f) rx = 0;
         if (fabsf(ry) < 0.15f) ry = 0;
 
-        ang -= rx * 0.06f;
-        pitch += ry * 0.04f;
-        if (pitch > 0.6f) pitch = 0.6f;
-        if (pitch < -0.6f) pitch = -0.6f;
+        yaw -= rx * 0.06f;
+        pitch -= ry * 0.04f;
+        if (pitch > 1.2f) pitch = 1.2f;
+        if (pitch < -1.2f) pitch = -1.2f;
 
-        if (dados.BTN_LEFT)  ang -= 0.04f;
-        if (dados.BTN_RIGHT) ang += 0.04f;
+        float dt = 1.0f / 60.0f;
+        float vel = correr ? 4.0f : 2.0f;
 
-        {
-            float fx = px + cosf(ang) * 0.7f;
-            float fy = py + sinf(ang) * 0.7f;
-            perto_cerca = (cell_at(fx, fy) == 3);
-        }
+        float nx = px + sinf(yaw) * (-ly) * vel * dt + cosf(yaw) * lx * vel * dt;
+        float nz = pz + cosf(yaw) * (-ly) * vel * dt - sinf(yaw) * lx * vel * dt;
 
-        float altura_parkour = 0.0f;
-        if (parkour_estado == 1) {
-            parkour_t += 0.025f;
-            altura_parkour = sinf(parkour_t * 1.57f) * 1.2f;
-            if (parkour_t > 0.5f && parkour_t < 0.55f) {
-                float alvo_y = py - 1.4f;
-                if (!parede(px, alvo_y)) py = alvo_y;
-            }
-            if (parkour_t >= 1.0f) {
-                parkour_estado = 0;
-                parkour_t = 0.0f;
-            }
-        }
+        if (!parede(nx, pz)) px = nx;
+        if (!parede(px, nz)) pz = nz;
 
-        if (parkour_estado == 0) {
-            if (andar_frente > 1) andar_frente = 1;
-            if (andar_frente < -1) andar_frente = -1;
-            if (andar_lado > 1) andar_lado = 1;
-            if (andar_lado < -1) andar_lado = -1;
+        /* Matrizes 3D */
+        float aspect = (float)res.width / (float)res.height;
+        Mat4 proj = mat_perspective(75.0f, aspect, 0.1f, 64.0f);
+        Mat4 view = mat_lookat(
+            px, 1.6f, pz,
+            px + sinf(yaw) * cosf(pitch),
+            1.6f + sinf(pitch),
+            pz + cosf(yaw) * cosf(pitch)
+        );
+        Mat4 mvp = mat_mul(proj, view);
 
-            float vel = correr ? 0.085f : 0.045f;
-            float passof = andar_frente * vel;
-            float passol = andar_lado * vel;
+        /* GPU render */
+        gcmSetClearColor(ctx, noturna ? 0xFF002000 : 0xFF182028);
+        rsxSetViewport(ctx, 0, 0, res.width, res.height, 0.0f, 1.0f, 1.0f, 1.0f);
+        rsxSetScissor(ctx, 0, 0, res.width, res.height);
+        rsxClearSurface(ctx, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B |
+                              GCM_CLEAR_A | GCM_CLEAR_S | GCM_CLEAR_Z);
 
-            float dirX = cosf(ang), dirY = sinf(ang);
-            float perpX = -dirY, perpY = dirX;
+        build_world_3d(mvp, noturna);
+        draw_vertex_list();
 
-            float nx = px + dirX * passof + perpX * passol;
-            float ny = py + dirY * passof + perpY * passol;
-            if (!parede(nx, py)) px = nx;
-            if (!parede(px, ny)) py = ny;
-
-            if ((passof != 0 || passol != 0) && cam_ativa) walkTime += 0.25f;
-        }
-        balanco = sinf(walkTime);
-
-        if (cam_ativa) {
-            cam_subida += 0.08f;
-            if (cam_subida > 1.0f) cam_subida = 1.0f;
-        } else {
-            cam_subida -= 0.08f;
-            if (cam_subida < 0.0f) cam_subida = 0.0f;
-        }
-
-        if (noturna && cam_ativa) {
-            bateria -= 0.05f;
-            if (bateria <= 0) { bateria = 0; noturna = 0; }
-        } else {
-            if (bateria < 100.0f) bateria += 0.01f;
-        }
-        if (!cam_ativa) noturna = 0;
-
-        tempo += 1.0f / 60.0f;
-
-        int horizonte = (int)(RH / 2 + pitch * RH * 0.5f + altura_parkour * 20.0f);
-        if (horizonte < 1) horizonte = 1;
-        if (horizonte > RH - 1) horizonte = RH - 1;
-
-        int linhas_ceu = horizonte;
-        if (linhas_ceu > RH) linhas_ceu = RH;
-        memcpy(framebuf, ceu_buf, linhas_ceu * RW * sizeof(u32));
-
-        /* Raycaster com textura e perspectiva 3D */
-        for (int x = 0; x < RW; x++) {
-            float a = ang + ((float)x / RW - 0.5f) * 1.05f;
-            float cx = cosf(a), cy = sinf(a), d = 0.04f;
-            int tipo = 1;
-            float lado = 0.0f;
-            while (d < 20.0f) {
-                float wx = px + cx * d;
-                float wy = py + cy * d;
-                if (parede(wx, wy)) {
-                    tipo = cell_at(wx, wy);
-                    lado = fabsf(wx - floorf(wx)) < fabsf(wy - floorf(wy)) ? wx : wy;
-                    break;
-                }
-                d += 0.04f;
-            }
-            float perp = d * cosf(a - ang);
-            if (perp < 0.05f) perp = 0.05f;
-
-            int alt = (int)(RH / (perp + 0.01f));
-            if (alt > RH) alt = RH;
-            if (parkour_estado != 0 && tipo == 3) alt /= 2;
-
-            topo[x] = horizonte - alt / 2;
-            dist_col[x] = perp;
-            hit_tipo[x] = tipo;
-            tex_u[x] = (lado - floorf(lado));
-        }
-
-        /* Desenha paredes e chão */
-        for (int y = 0; y < RH; y++) {
-            u32 *linha = &framebuf[y * RW];
-            for (int x = 0; x < RW; x++) {
-                int t = topo[x];
-                int b = horizonte + (horizonte - t);
-
-                if (y < t) {
-                    /* céu já copiado */
-                    if (y >= linhas_ceu) linha[x] = ceu_buf[y * RW + x];
-                } else if (y < b) {
-                    int tipo = hit_tipo[x];
-                    const u32 *tex = tex_azulejo;
-                    if (tipo == 2) tex = tex_pedra;
-                    else if (tipo == 3) tex = tex_cerca;
-                    else if (tipo == 4) tex = tex_porta;
-                    else if (tipo == 5) tex = tex_torre;
-                    else if (tipo == 6) tex = tex_muro;
-
-                    int ty = (int)(((float)(y - t) / (float)(b - t + 1)) * TS);
-                    int tx = (int)(tex_u[x] * TS);
-                    u32 c = tex[(ty & (TS - 1)) * TS + (tx & (TS - 1))];
-
-                    float luz = 1.0f / (1.0f + dist_col[x] * dist_col[x] * 0.06f);
-                    if (noturna) luz = 1.15f;
-
-                    int r = (int)((c >> 16 & 0xFF) * luz);
-                    int g = (int)((c >>  8 & 0xFF) * luz);
-                    int bl= (int)((c       & 0xFF) * luz);
-                    if (r > 255) r = 255; if (g > 255) g = 255; if (bl > 255) bl = 255;
-
-                    if (noturna)
-                        linha[x] = 0xFF000000 | ((g / 5) << 16) | (g << 8) | (g / 5);
-                    else
-                        linha[x] = 0xFF000000 | (r << 16) | (g << 8) | bl;
-                } else {
-                    /* Chão 3D em perspectiva real (floorcasting) */
-                    float dy = (float)(y - horizonte) + 1.0f;
-                    float dist_chao = ((float)RH * 0.5f) / dy;
-                    if (dist_chao > 20.0f) dist_chao = 20.0f;
-
-                    /* Direção do raio central desta coluna */
-                    float ra = ang + ((float)x / RW - 0.5f) * 1.05f;
-                    float fx = px + cosf(ra) * dist_chao;
-                    float fy = py + sinf(ra) * dist_chao;
-
-                    int tx = (int)(fx * 16.0f) & (TS - 1);
-                    int ty = (int)(fy * 16.0f) & (TS - 1);
-                    u32 c = tex_chao[ty * TS + tx];
-
-                    float luz = 1.0f / (1.0f + dist_chao * dist_chao * 0.04f);
-                    if (noturna) luz = 1.0f;
-
-                    int r = (int)((c >> 16 & 0xFF) * luz);
-                    int g = (int)((c >>  8 & 0xFF) * luz);
-                    int bl= (int)((c       & 0xFF) * luz);
-                    if (r < 4) r = 4; if (g < 4) g = 4; if (bl < 4) bl = 4;
-                    if (r > 255) r = 255; if (g > 255) g = 255; if (bl > 255) bl = 255;
-
-                    if (noturna)
-                        linha[x] = 0xFF000000 | ((g / 5) << 16) | (g << 8) | (g / 5);
-                    else
-                        linha[x] = 0xFF000000 | (r << 16) | (g << 8) | bl;
-                }
-            }
-        }
-
-        if (noturna && cam_ativa) {
-            aplicar_visor_noturno(tempo, bateria);
-        }
-
-        if (cam_ativa || cam_subida > 0.0f)
-            hud_camera_outlast(balanco, noturna, cam_subida);
-
-        if (!noturna) hud_bateria(bateria);
-
-        if (perto_cerca && parkour_estado == 0) {
-            int pisca = ((int)(tempo * 3.0f)) % 2;
-            if (pisca) {
-                rect_buf(RW/2 - 30, RH - 17, 60, 8, 0xFF101010);
-                rect_buf(RW/2 - 28, RH - 15, 56, 4, 0xFF30FFFF);
-            }
-        }
-
-        upscale_tela(tela[atual], W, H);
-
-        gcmSetFlip(ctx, atual);
+        gcmSetFlip(ctx, cur_buf);
         rsxFlushBuffer(ctx);
+        rsxSetWaitFlip(ctx);
         gcmSetWaitFlip(ctx);
-        while (gcmGetFlipStatus() != 0) usleep(200);
-        gcmResetFlipStatus();
-        atual = !atual;
+        cur_buf ^= 1;
     }
 
     ioPadEnd();
