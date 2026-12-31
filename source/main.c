@@ -12,7 +12,6 @@
 
 #define HOST_SIZE (32*1024*1024)
 #define CB_SIZE   0x100000
-
 #define MAP_W 16
 #define MAP_H 16
 
@@ -46,7 +45,6 @@ static int parede(float x, float z) {
     return (c >= 1 && c <= 6);
 }
 
-/* ================= VERTEX 3D ================= */
 typedef struct {
     float x, y, z;
     float r, g, b, a;
@@ -59,7 +57,6 @@ static u32 depth_offset = 0;
 static u32 color_offset[2] = {0, 0};
 static int cur_buf = 0;
 
-/* Lista de triangulos acumulada por frame (otimizada na CPU e enviada de uma vez) */
 static Vertex *verts = NULL;
 static int vert_count = 0;
 static int vert_cap = 0;
@@ -69,7 +66,6 @@ static void vert_push(Vertex v) {
     verts[vert_count++] = v;
 }
 
-/* ================= MATEMATICA 3D ================= */
 typedef struct { float m[16]; } Mat4;
 
 static Mat4 mat_identity(void) {
@@ -95,9 +91,7 @@ static Mat4 mat_lookat(float ex, float ey, float ez,
     float fl = sqrtf(fx*fx + fy*fy + fz*fz);
     if (fl > 0.0001f) { fx /= fl; fy /= fl; fz /= fl; }
 
-    float sx = fy * 1.0f - fz * 0.0f;
-    float sy = fz * 0.0f - fx * 1.0f;
-    float sz = fx * 0.0f - fy * 0.0f;
+    float sx = fy, sy = -fx, sz = 0.0f;
     float sl = sqrtf(sx*sx + sy*sy + sz*sz);
     if (sl > 0.0001f) { sx /= sl; sy /= sl; sz /= sl; }
 
@@ -129,7 +123,6 @@ static Mat4 mat_mul(Mat4 a, Mat4 b) {
     return r;
 }
 
-/* ================= CONSTRUCAO DE QUADS 3D ================= */
 static void add_quad(Mat4 mvp,
                      float x0, float y0, float z0,
                      float x1, float y1, float z1,
@@ -152,7 +145,7 @@ static void add_quad(Mat4 mvp,
 
         v[i].x = (ox * invw * 0.5f + 0.5f) * res.width;
         v[i].y = (oy * invw * 0.5f + 0.5f) * res.height;
-        v[i].z = oz * invw;
+        v[i].z = oz * invw * 0.5f + 0.5f;
         v[i].r = r; v[i].g = g; v[i].b = b; v[i].a = a;
     }
 
@@ -160,7 +153,6 @@ static void add_quad(Mat4 mvp,
     vert_push(v[0]); vert_push(v[2]); vert_push(v[3]);
 }
 
-/* ================= MUNDO 3D ================= */
 static void build_world_3d(Mat4 mvp, int noturna) {
     vert_count = 0;
 
@@ -168,26 +160,13 @@ static void build_world_3d(Mat4 mvp, int noturna) {
     float cg = noturna ? 0.12f : 0.12f;
     float cb = noturna ? 0.03f : 0.10f;
 
-    /* Chao 3D */
-    add_quad(mvp,
-             0, 0, 0,
-             MAP_W, 0, 0,
-             MAP_W, 0, MAP_H,
-             0, 0, MAP_H,
-             cr, cg, cb, 1.0f);
+    add_quad(mvp, 0,0,0, MAP_W,0,0, MAP_W,0,MAP_H, 0,0,MAP_H, cr,cg,cb,1.0f);
 
-    /* Teto 3D */
     float tr = noturna ? 0.01f : 0.10f;
     float tg = noturna ? 0.05f : 0.10f;
     float tb = noturna ? 0.02f : 0.14f;
-    add_quad(mvp,
-             0, 3.2f, 0,
-             MAP_W, 3.2f, 0,
-             MAP_W, 3.2f, MAP_H,
-             0, 3.2f, MAP_H,
-             tr, tg, tb, 1.0f);
+    add_quad(mvp, 0,3.2f,0, MAP_W,3.2f,0, MAP_W,3.2f,MAP_H, 0,3.2f,MAP_H, tr,tg,tb,1.0f);
 
-    /* Paredes 3D com alturas diferentes (torres mais altas!) */
     for (int z = 0; z < MAP_H; z++) {
         for (int x = 0; x < MAP_W; x++) {
             int c = mapa[z][x] - '0';
@@ -195,16 +174,14 @@ static void build_world_3d(Mat4 mvp, int noturna) {
 
             float h = 3.2f;
             float r = 0.40f, g = 0.36f, b = 0.32f;
-            if (c == 1) { r = 0.45f; g = 0.48f; b = 0.52f; }         /* azulejo */
-            else if (c == 2) { r = 0.42f; g = 0.34f; b = 0.26f; h = 4.2f; } /* fachada */
-            else if (c == 3) { r = 0.20f; g = 0.20f; b = 0.20f; h = 1.8f; } /* cerca */
-            else if (c == 4) { r = 0.30f; g = 0.18f; b = 0.08f; }         /* porta */
-            else if (c == 5) { r = 0.38f; g = 0.32f; b = 0.26f; h = 6.5f; } /* torres */
-            else if (c == 6) { r = 0.32f; g = 0.30f; b = 0.28f; h = 3.4f; } /* muro */
+            if (c == 1) { r = 0.45f; g = 0.48f; b = 0.52f; }
+            else if (c == 2) { r = 0.42f; g = 0.34f; b = 0.26f; h = 4.2f; }
+            else if (c == 3) { r = 0.20f; g = 0.20f; b = 0.20f; h = 1.8f; }
+            else if (c == 4) { r = 0.30f; g = 0.18f; b = 0.08f; }
+            else if (c == 5) { r = 0.38f; g = 0.32f; b = 0.26f; h = 6.5f; }
+            else if (c == 6) { r = 0.32f; g = 0.30f; b = 0.28f; h = 3.4f; }
 
-            if (noturna) {
-                r *= 0.25f; g *= 1.1f; b *= 0.3f;
-            }
+            if (noturna) { r *= 0.25f; g *= 1.1f; b *= 0.3f; }
 
             float x0 = (float)x, x1 = x + 1.0f;
             float z0 = (float)z, z1 = z + 1.0f;
@@ -221,35 +198,6 @@ static void build_world_3d(Mat4 mvp, int noturna) {
     }
 }
 
-/* ================= ENVIO PARA GPU (DRAW) ================= */
-static void draw_vertex_list(void) {
-    /* Envia a lista de vertices transformados em NDC para o RSX desenhar */
-    rsxSetViewport(ctx, 0, 0, res.width, res.height, 0.0f, 1.0f, 1.0f, 1.0f);
-    rsxSetScissor(ctx, 0, 0, res.width, res.height);
-    rsxSetDepthTestEnable(ctx, GCM_TRUE);
-    rsxSetDepthFunc(ctx, GCM_LESS);
-    rsxSetDepthWriteEnable(ctx, GCM_TRUE);
-    rsxSetCullFace(ctx, GCM_CULL_NONE);
-    rsxSetShadeModel(ctx, GCM_SHADE_MODEL_FLAT);
-
-    /* Aloca os vertices na memoria RSX e desenha */
-    u32 vtx_size = vert_count * sizeof(Vertex);
-    if (vtx_size == 0) return;
-
-    void *rsxVerts = rsxMemalign(64, vtx_size);
-    memcpy(rsxVerts, verts, vtx_size);
-
-    u32 offset = 0;
-    rsxAddressToOffset(rsxVerts, &offset);
-
-    rsxBindVertexArrayAttrib(ctx, 0, GCM_VERTEX_DATA_TYPE_F32, 3, 0, offset);
-    rsxBindVertexArrayAttrib(ctx, 3, GCM_VERTEX_DATA_TYPE_F32, 4, 12, offset);
-    rsxDrawVertexArray(ctx, GCM_TYPE_TRIANGLES, 0, vert_count);
-
-    rsxFree(rsxVerts);
-}
-
-/* ================= MAIN ================= */
 int main(void) {
     videoState estado;
     videoConfiguration cfg = {0};
@@ -288,6 +236,8 @@ int main(void) {
     float yaw = 0.0f, pitch = 0.0f;
     int noturna = 0, triAntes = 0, correr = 0;
 
+    gcmResetFlipStatus();
+
     while (1) {
         ioPadGetInfo(&info);
         if (info.status[0]) {
@@ -324,7 +274,6 @@ int main(void) {
         if (!parede(nx, pz)) px = nx;
         if (!parede(px, nz)) pz = nz;
 
-        /* Matrizes 3D */
         float aspect = (float)res.width / (float)res.height;
         Mat4 proj = mat_perspective(75.0f, aspect, 0.1f, 64.0f);
         Mat4 view = mat_lookat(
@@ -335,15 +284,35 @@ int main(void) {
         );
         Mat4 mvp = mat_mul(proj, view);
 
-        /* GPU render */
-        gcmSetClearColor(ctx, noturna ? 0xFF002000 : 0xFF182028);
-        rsxSetViewport(ctx, 0, 0, res.width, res.height, 0.0f, 1.0f, 1.0f, 1.0f);
-        rsxSetScissor(ctx, 0, 0, res.width, res.height);
+        /* Limpa a tela */
+        rsxSetClearColor(ctx, noturna ? 0xFF002000 : 0xFF182028);
         rsxClearSurface(ctx, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B |
                               GCM_CLEAR_A | GCM_CLEAR_S | GCM_CLEAR_Z);
 
+        /* Viewport com os arrays de escala/offset que o RSX pede */
+        f32 view_scale[4]  = { (f32)(res.width * 0.5f), (f32)(-res.height * 0.5f), 0.5f, 0.0f };
+        f32 view_offset[4] = { (f32)(res.width * 0.5f), (f32)( res.height * 0.5f), 0.5f, 0.0f };
+        rsxSetViewport(ctx, 0, 0, res.width, res.height, 0.0f, 1.0f, view_scale, view_offset);
+        rsxSetScissor(ctx, 0, 0, res.width, res.height);
+
         build_world_3d(mvp, noturna);
-        draw_vertex_list();
+
+        /* Desenha os triângulos na GPU */
+        u32 vtx_size = vert_count * sizeof(Vertex);
+        if (vtx_size > 0) {
+            void *rsxVerts = rsxMemalign(64, vtx_size);
+            memcpy(rsxVerts, verts, vtx_size);
+
+            u32 offset = 0;
+            rsxAddressToOffset(rsxVerts, &offset);
+
+            /* 8 argumentos exigidos pelo header do PSL1GHT */
+            rsxBindVertexArrayAttrib(ctx, 0, GCM_VERTEX_DATA_TYPE_F32, 3, 0, 0, offset, 0); /* posicao */
+            rsxBindVertexArrayAttrib(ctx, 3, GCM_VERTEX_DATA_TYPE_F32, 4, 0, 0, offset + 12, 0); /* cor */
+
+            rsxDrawVertexArray(ctx, GCM_TYPE_TRIANGLES, 0, vert_count);
+            rsxFree(rsxVerts);
+        }
 
         gcmSetFlip(ctx, cur_buf);
         rsxFlushBuffer(ctx);
