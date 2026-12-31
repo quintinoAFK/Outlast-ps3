@@ -10,8 +10,8 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       PS3DEV: /opt/ps3dev
-      PSL1GHT: /opt/ps3dev/PSL1GHT
-      PATH: /opt/ps3dev/bin:/opt/ps3dev/ppu/bin:/opt/ps3dev/spu/bin:/opt/ps3dev/PSL1GHT/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      PSL1GHT: /opt/ps3dev
+      PATH: /opt/ps3dev/bin:/opt/ps3dev/ppu/bin:/opt/ps3dev/spu/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
     steps:
       - uses: actions/checkout@v4
@@ -19,32 +19,18 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            git make gcc g++ flex bison texinfo patch wget curl \
-            libncurses5-dev libssl-dev zlib1g-dev libgmp3-dev \
-            libmpfr-dev libmpc-dev libelf-dev libtool libtool-bin \
-            build-essential pkg-config autoconf automake
+          sudo apt-get install -y build-essential wget tar
 
-      - name: Cache ps3toolchain
-        id: cache-toolchain
-        uses: actions/cache@v4
-        with:
-          path: /opt/ps3dev
-          key: ps3toolchain-v3-${{ runner.os }}
-
-      - name: Build ps3toolchain + PSL1GHT
-        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+      - name: Download prebuilt ps3dev toolchain
         run: |
           sudo mkdir -p /opt/ps3dev
           sudo chown -R $USER:$USER /opt/ps3dev
-          git clone --depth 1 https://github.com/ps3dev/ps3toolchain.git /tmp/ps3toolchain
-          cd /tmp/ps3toolchain
-          ./toolchain.sh ppu
-          git clone --depth 1 https://github.com/ps3dev/PSL1GHT.git /opt/ps3dev/PSL1GHT
-          cd /opt/ps3dev/PSL1GHT
-          make install-ctrl
-          make
-          make install
+          cd /opt
+          # Baixa o archive nightly mais recente do ps3dev
+          wget -q https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-07-26/ps3dev-linux-X64.tar.gz -O ps3dev.tar.gz
+          tar xzf ps3dev.tar.gz -C /opt
+          # O archive extrai como /opt/ps3dev/ — confirma
+          ls -la /opt/ps3dev/bin | head
 
       - name: Build game (.self)
         run: |
